@@ -292,6 +292,21 @@ class Peer:
             if self.connections.get(conn.remote_id) is conn:
                 del self.connections[conn.remote_id]
 
+        # the neighbor's state is kept (its bitfield counts for check_if_everyone_done),
+        # but a piece we were waiting on from it will never come, so free it up
+        # for another neighbor to be asked
+        with self.state_lock:
+            state = self.neighbors.get(conn.remote_id)
+            if state is not None and state.conn is conn:
+                state.requested_piece = None
+                state.they_choke_us = True
+
+    def active_neighbors(self):
+        # neighbors whose connection is still open. use this (not self.neighbors)
+        # when choosing who to unchoke or request from.
+        # caller should hold state_lock
+        return [s for s in self.neighbors.values() if s.is_connected()]
+
     # ---------------------------------------------------------------------
     # message handlers, one per type. each runs on that connection's reader thread.
     # ---------------------------------------------------------------------

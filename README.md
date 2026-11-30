@@ -35,10 +35,16 @@ Each peer writes its log to `log_peer_<peerID>.log`.
 | `neighbor.py` | What a peer knows about one neighbor (bitfield, interest, choking) |
 | `peer_log.py` | Every log line the spec requires, in one place |
 
-## Team conventions
+## Implementation Conventions
 
 - All protocol state (`Peer.bitfield` and everything in `Peer.neighbors`) is
   guarded by the single `Peer.state_lock`.
 - Each message type has one handler, `Peer.on_<type>(conn, msg)`.
 - Write log lines through `self.log.<method>()` (see `peer_log.py`) to ensure correct wording.
 - Send protocol messages through `self.neighbors[...]`, not `self.connections`.
+- Neighbors stay in `Peer.neighbors` after they disconnect. When choosing who
+  to unchoke or request from, use `Peer.active_neighbors()`.
+- Don't do file reads/writes while holding `state_lock`; it blocks every
+  connection. Do the I/O first, then take the lock to update state.
+- Call `Peer.after_piece_downloaded()` from `on_piece` after saving a piece,
+  updating `self.bitfield`, and sending `have` to everyone.

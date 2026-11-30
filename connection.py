@@ -86,8 +86,12 @@ class PeerConnection:
             self.peer.on_connect(self)  # handshake happens here
             while not self.closed:
                 self.peer.handle_message(self)
-        except (ConnectionClosed, OSError, ValueError):
-            pass
+        except ConnectionClosed:
+            pass  # the other side closed normally
+        except (OSError, ValueError) as e:
+            # print unless we closed it ourselves (e.g. during shutdown)
+            if not self.closed:
+                print(f"{self}: closing because of {e!r}")
         finally:
             self.close()
 

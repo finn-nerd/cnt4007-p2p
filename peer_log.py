@@ -33,6 +33,8 @@ class PeerLog:
     # --- choosing neighbors ---
 
     def preferred_neighbors(self, ids):
+        if not ids:
+            return  # nobody is interested, so there's no list to log
         id_list = ", ".join(str(i) for i in ids)
         self.write(f"Peer {self.peer_id} has the preferred neighbors {id_list}.")
 
