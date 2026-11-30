@@ -331,9 +331,17 @@ class Peer:
     # ---------------------------------------------------------------------
 
     def on_choke(self, conn, msg):
-        # TODO: log choked_by, set they_choke_us, give back requested_piece
-        # so another neighbor can be asked for it
-        pass
+        # log choked by neighbor
+        self.log.choked_by(conn.remote_id)
+
+        with self.state_lock:
+            state = self.neighbor(conn)
+
+            # set variable to indicate neighbor chokes self now
+            state.they_choke_us = True
+
+            # piece that was requested won't come now that self is choked by neighbor, so free it up for another neighbor
+            state.requested_piece = None
 
     def on_unchoke(self, conn, msg):
         # log that neighbor unchokes self, edit variables as such, and request random piece from neighbor
