@@ -15,7 +15,7 @@ from connection import PeerConnection
 from messages import (parse_message, Handshake, HANDSHAKE_LENGTH,
                       CHOKE, UNCHOKE, INTERESTED, NOT_INTERESTED,
                       HAVE, BITFIELD, REQUEST, PIECE,
-                      Bitfield, Interested, NotInterested, Request, Have)
+                      Bitfield, Interested, NotInterested, Request, Have, Piece)
 from neighbor import NeighborState
 from peer_log import PeerLog
 from choking import ChokeManager
@@ -129,6 +129,12 @@ class Peer:
         with open(self.file_path, "r+b") as f: # read file that already exists and write bytes into it
             f.seek(index * self.common.piece_size)
             f.write(data)
+
+    def read_piece(self, index):
+        # read one piece from the file, the last one can be shorter
+        with open(self.file_path, "rb") as f:
+            f.seek(index * self.common.piece_size)
+            return f.read(self.common.get_piece_size(index))
 
     def start_server(self):
         self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -352,8 +358,23 @@ class Peer:
             self.request_random_piece(state)
 
     def on_request(self, conn, msg):
-        # TODO: send the piece if we aren't choking this neighbor
-        pass
+        index = msg.piece_index
+        if index >= self.common.num_pieces:
+            raise ValueError(f"peer {conn.remote_id} requested piece {index}, but there are only {self.common.num_pieces}")
+
+        # if we choked them after they sent this, just ignore it (spec says to expect this)
+        with self.state_lock:
+            if self.neighbor(conn).we_choke_them or not self.bitfield[index]:
+                return
+
+        # read outside the lock so a slow read doesn't hold up the other connections
+        data = self.read_piece(index)
+
+        # check again, the choke timer might have run while we were reading
+        with self.state_lock:
+            if self.neighbor(conn).we_choke_them:
+                return
+            conn.send(Piece(index, data).to_bytes())
 
     def on_piece(self, conn, msg):
         # handles what to do when neighbor sends a piece
