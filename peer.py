@@ -320,6 +320,9 @@ class Peer:
                 state.requested_piece = None
                 state.they_choke_us = True
 
+                # the freed piece can now be asked for from another neighbor
+                self.request_from_idle_neighbors()
+
     def active_neighbors(self):
         # neighbors whose connection is still open. use this (not self.neighbors)
         # when choosing who to unchoke or request from.
@@ -342,6 +345,9 @@ class Peer:
 
             # piece that was requested won't come now that self is choked by neighbor, so free it up for another neighbor
             state.requested_piece = None
+
+            # that piece might be one an idle neighbor could give, so let them ask for it
+            self.request_from_idle_neighbors()
 
     def on_unchoke(self, conn, msg):
         # log that neighbor unchokes self, edit variables as such, and request random piece from neighbor
@@ -429,6 +435,8 @@ class Peer:
             # a new piece can only make us more interested, so this only ever
             # sends 'interested' (and only if we weren't already)
             self.update_interest(state)
+            # if this neighbor is already unchoking self but self was idle (it had nothing self needed before), it won't send another unchoke, so ask it for a piece now
+            self.request_random_piece(state)
             # this might have been the last piece anyone was missing
             self.check_if_everyone_done()
 
@@ -495,6 +503,11 @@ class Peer:
         index = random.choice(candidates)
         state.requested_piece = index
         state.conn.send(Request(index).to_bytes())
+
+    def request_from_idle_neighbors(self):
+        # after a piece is freed (choke/disconnect), let idle unchoking neighbors request it
+        for s in self.active_neighbors():
+            self.request_random_piece(s)
 
     def after_piece_downloaded(self):
         # Call this after saving a new piece, updating self.bitfield, and sending 'have' to everyone (from on_piece).
