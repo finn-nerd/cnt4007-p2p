@@ -3,3 +3,5 @@ __pycache__/
 peer_*/
 log_peer_*.log
 .DS_Store
+docker/out/
+docker/data/

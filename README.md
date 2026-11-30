@@ -23,6 +23,20 @@ python3 peerProcess.py 1002
 
 Each peer writes its log to `log_peer_<peerID>.log`.
 
+### Running with Docker (6 isolated peers)
+
+Each peer runs in its own `python:3.11-slim` container with its own hostname,
+IP and files, using `docker/Common.cfg` (20 MB file, 16384-byte pieces) and
+`docker/PeerInfo.cfg` (peer 1001 starts with the file).
+
+1. Optional: put the file to share at `docker/data/<FileName>` and set
+   `FileName`/`FileSize` in `docker/Common.cfg` to match. If it's missing, a
+   random file of `FileSize` bytes is created there.
+2. Run `docker compose up`. Peers start in `PeerInfo.cfg` order, and each
+   container exits once every peer has the whole file.
+3. Each peer's log and `peer_<ID>/` folder are in `docker/out/<ID>/`.
+4. Clean up with `docker compose down`.
+
 ## Layout
 
 | File | Purpose |

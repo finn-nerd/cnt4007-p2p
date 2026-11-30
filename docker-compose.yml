@@ -1,0 +1,53 @@
+# Runs 6 peers, each in its own container (own hostname, IP and files).
+# Uses docker/Common.cfg and docker/PeerInfo.cfg. Start with: docker compose up
+# Each peer's working directory (log + peer_<ID> folder) ends up in docker/out/<ID>/.
+
+x-peer: &peer
+  image: python:3.11-slim
+  working_dir: /project
+  environment:
+    PYTHONUNBUFFERED: "1"  # show prints right away
+  restart: "no"            # a peer that exits (all peers done) stays stopped
+
+services:
+  peer1001:
+    <<: *peer
+    hostname: peer1001
+    command: ["sh", "/src/docker/run_peer.sh", "1001"]
+    volumes: [".:/src:ro", "./docker/data:/data", "./docker/out/1001:/project"]
+
+  # depends_on makes each peer start after the one listed before it in PeerInfo.cfg
+  peer1002:
+    <<: *peer
+    hostname: peer1002
+    command: ["sh", "/src/docker/run_peer.sh", "1002"]
+    volumes: [".:/src:ro", "./docker/data:/data", "./docker/out/1002:/project"]
+    depends_on: [peer1001]
+
+  peer1003:
+    <<: *peer
+    hostname: peer1003
+    command: ["sh", "/src/docker/run_peer.sh", "1003"]
+    volumes: [".:/src:ro", "./docker/data:/data", "./docker/out/1003:/project"]
+    depends_on: [peer1002]
+
+  peer1004:
+    <<: *peer
+    hostname: peer1004
+    command: ["sh", "/src/docker/run_peer.sh", "1004"]
+    volumes: [".:/src:ro", "./docker/data:/data", "./docker/out/1004:/project"]
+    depends_on: [peer1003]
+
+  peer1005:
+    <<: *peer
+    hostname: peer1005
+    command: ["sh", "/src/docker/run_peer.sh", "1005"]
+    volumes: [".:/src:ro", "./docker/data:/data", "./docker/out/1005:/project"]
+    depends_on: [peer1004]
+
+  peer1006:
+    <<: *peer
+    hostname: peer1006
+    command: ["sh", "/src/docker/run_peer.sh", "1006"]
+    volumes: [".:/src:ro", "./docker/data:/data", "./docker/out/1006:/project"]
+    depends_on: [peer1005]
