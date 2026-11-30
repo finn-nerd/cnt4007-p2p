@@ -1,4 +1,4 @@
-# Picks preferred neighbors every p seconds.
+# Picks preferred neighbors every p seconds and an optimistic neighbor every m seconds.
 # Everyone else stays choked.
 
 import random
@@ -16,12 +16,14 @@ class ChokeManager:
         self.k = peer.common.num_preferred
 
         self.preferred = set()
+        self.optimistic = None
 
         self.threads = []
 
     def start(self):
         timers = [
             (self.peer.common.unchoke_interval, self.update_preferred, "preferred"),
+            (self.peer.common.optimistic_interval, self.update_optimistic, "optimistic"),
         ]
         for interval, job, name in timers:
             t = threading.Thread(target=self.run_every, args=(interval, job),
@@ -59,7 +61,7 @@ class ChokeManager:
                 if n.peer_id in new_preferred:
                     if n.we_choke_them:
                         self.unchoke(n)
-                elif not n.we_choke_them:
+                elif n.peer_id != self.optimistic and not n.we_choke_them:
                     self.choke(n)
 
             for n in self.peer.neighbors.values():
@@ -70,6 +72,26 @@ class ChokeManager:
 
         if changed:
             self.peer.log.preferred_neighbors(sorted(new_preferred))
+
+    def update_optimistic(self):
+        with self.peer.state_lock:
+            active = self.peer.active_neighbors()
+            candidates = [n for n in active if n.we_choke_them and n.they_are_interested]
+            if not candidates:
+                return
+
+            pick = random.choice(candidates)
+
+            # choke the old one unless it got picked as preferred
+            old = self.peer.neighbors.get(self.optimistic)
+            if old is not None and old.is_connected() and old.peer_id not in self.preferred:
+                if not old.we_choke_them:
+                    self.choke(old)
+
+            self.optimistic = pick.peer_id
+            self.unchoke(pick)
+
+        self.peer.log.optimistic_neighbor(pick.peer_id)
 
     # only call these while holding state_lock
     def choke(self, n):
