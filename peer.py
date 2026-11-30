@@ -5,6 +5,7 @@
 # - tracking what we know about each neighbor
 
 import os
+import random
 import socket
 import threading
 import time
@@ -14,7 +15,7 @@ from connection import PeerConnection
 from messages import (parse_message, Handshake, HANDSHAKE_LENGTH,
                       CHOKE, UNCHOKE, INTERESTED, NOT_INTERESTED,
                       HAVE, BITFIELD, REQUEST, PIECE,
-                      Bitfield, Interested, NotInterested)
+                      Bitfield, Interested, NotInterested, Request)
 from neighbor import NeighborState
 from peer_log import PeerLog
 
@@ -329,8 +330,12 @@ class Peer:
         pass
 
     def on_unchoke(self, conn, msg):
-        # TODO: log unchoked_by, clear they_choke_us, request a random piece
-        pass
+        # log that neighbor unchokes self, edit variables as such, and request random piece from neighbor
+        self.log.unchoked_by(conn.remote_id)
+        with self.state_lock:
+            state = self.neighbor(conn)
+            state.they_choke_us = False
+            self.request_random_piece(state)
 
     def on_request(self, conn, msg):
         # TODO: send the piece if we aren't choking this neighbor
@@ -404,6 +409,32 @@ class Peer:
             state.conn.send(Interested().to_bytes())
         else:
             state.conn.send(NotInterested().to_bytes())
+
+    def request_random_piece(self, state):
+        # caller should hold state_lock
+        # if neighbor chokes self or requested piece was already requested to this same neighbor, return
+        if state.they_choke_us or state.requested_piece is not None:
+            return
+
+        # get set of pieces already requested
+        already_requested = set()
+        for s in self.neighbors.values():
+            if s.requested_piece is not None:
+                already_requested.add(s.requested_piece)
+
+        # get possible pieces to request that neighbor has, self doesn't have yet, and haven't been requested yet
+        candidates = []
+        for i in range(self.common.num_pieces):
+            if state.bitfield[i] and not self.bitfield[i] and i not in already_requested:
+                candidates.append(i)
+
+        if not candidates:
+            return
+
+        # from candidates, choose piece randomly (as specified in specs)
+        index = random.choice(candidates)
+        state.requested_piece = index
+        state.conn.send(Request(index).to_bytes())
 
     def after_piece_downloaded(self):
         # Call this after saving a new piece, updating self.bitfield, and sending 'have' to everyone (from on_piece).
