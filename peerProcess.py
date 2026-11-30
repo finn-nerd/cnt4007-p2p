@@ -31,13 +31,13 @@ def main():
     except (ValueError, OSError) as e:
         print(f"Failed to start peer {peer_id}: {e}")
         if peer:
-            peer.stop()
+            peer.stop(graceful=False)
         sys.exit(1)
     except KeyboardInterrupt:
         # ctrl-c while still connecting to the other peers
         print(f"\nPeer {peer_id} interrupted during startup")
         if peer:
-            peer.stop()
+            peer.stop(graceful=False)
         sys.exit(1)
 
     print(f"Peer {peer_id} started with {common.num_pieces} pieces, has file: {peer.info.has_file}")

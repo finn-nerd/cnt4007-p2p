@@ -13,12 +13,14 @@ import struct
 from connection import PeerConnection
 from messages import (parse_message, Handshake, HANDSHAKE_LENGTH,
                       CHOKE, UNCHOKE, INTERESTED, NOT_INTERESTED,
-                      HAVE, BITFIELD, REQUEST, PIECE)
+                      HAVE, BITFIELD, REQUEST, PIECE,
+                      Bitfield, Interested, NotInterested)
 from neighbor import NeighborState
 from peer_log import PeerLog
 
 RETRIES = 10       # how many times to try connecting to a peer
 RETRY_DELAY = 1    # seconds between tries
+CLOSE_TIMEOUT = 5  # seconds to wait on each connection when shutting down
 
 
 class Peer:
@@ -57,6 +59,7 @@ class Peer:
 
         self.server = None
         self.done = threading.Event()
+        self.stopped = False  # set once stop() has run (uses conn_lock)
 
         # which method handles which message type (see handle_message)
         self.handlers = {
@@ -164,18 +167,27 @@ class Peer:
         conn.sock.settimeout(None)  # create_connection set a timeout, we don't want it after connecting
 
     def run(self):
-        # main thread just waits here until we're told to stop
+        # main thread just waits here until we're told to stop.
+        # check_if_everyone_done() sets self.done when every peer has the file.
+        self.check_if_everyone_done()  # only matters if we're the only peer
+        graceful = True
         try:
             while not self.done.is_set():
-                self.done.wait(1)
+                self.done.wait(1) # (1) lets ctrl-c still work to kill
         except KeyboardInterrupt:
             print(f"\nPeer {self.peer_id} interrupted")
+            graceful = False
         finally:
-            self.stop()
+            self.stop(graceful)
 
-    def stop(self):
-        if self.done.is_set() and self.server is None:
-            return  # already stopped
+    def stop(self, graceful=True):
+        # graceful=True: send whatever is still queued and let each neighbor close its end first.
+        # graceful=False (ctrl-c, startup errors): just close.
+        with self.conn_lock:
+            if self.stopped:
+                return
+            self.stopped = True
+            all_conns = list(self.connections.values()) + self.pending
         self.done.set()
 
         if self.server:
@@ -185,8 +197,21 @@ class Peer:
                 pass
             self.server = None
 
-        with self.conn_lock:
-            all_conns = list(self.connections.values()) + self.pending
+        if graceful:
+            # every writer sends what's left in its queue, all at the same time
+            for conn in all_conns:
+                conn.finish_sending()
+            # once a writer is done, tell that neighbor we're done sending
+            for conn in all_conns:
+                if conn.writer.is_alive():
+                    conn.writer.join(CLOSE_TIMEOUT)
+                conn.shutdown_write()
+            # wait for each neighbor to close its end (our reader sees EOF).
+            # (closing with unread data can make the OS reset the connection, bad)
+            for conn in all_conns:
+                if conn.reader.is_alive():
+                    conn.reader.join(CLOSE_TIMEOUT)
+
         for conn in all_conns:
             conn.close()
         print(f"Peer {self.peer_id} stopped")
@@ -233,10 +258,18 @@ class Peer:
         self.handshake_done(conn)
 
     def handshake_done(self, conn):
-        # both sides have handshaked, so start tracking this neighbor
+        # both sides have handshaked, so start tracking this neighbor & tell it which pieces we have.
+
+        # adding the neighbor + queueing the bitfield both need state_lock
+        # other threads only send through self.neighbors, so nothing can get queued before our bitfield
+        # this means bitfield is always the first post-handshake msg
         with self.state_lock:
             self.neighbors[conn.remote_id] = NeighborState(
                 conn.remote_id, conn, self.common.num_pieces)
+
+            # a peer with no pieces is allowed to skip the bitfield (neighbors init to all false)
+            if any(self.bitfield):
+                conn.send(Bitfield(list(self.bitfield)).to_bytes())
 
     def handle_message(self, conn):
         # verify message length is non-zero/negative
@@ -282,17 +315,95 @@ class Peer:
         pass
 
     def on_bitfield(self, conn, msg):
-        # TODO
-        pass
+        # the neighbor told us every piece it has (only sent right after the handshake)
+        with self.state_lock:
+            state = self.neighbor(conn)
+            state.bitfield = msg.bitfield
+            # always answer bitfields with 'interested' or 'not_interested'
+            self.update_interest(state, always_send=True)
+            self.check_if_everyone_done()
 
     def on_have(self, conn, msg):
-        # TODO
-        pass
+        # the neighbor just got one more piece
+        index = msg.piece_index
+        if index >= self.common.num_pieces:
+            # bad index means the neighbor is broken. ValueError closes the connection
+            raise ValueError(f"peer {conn.remote_id} sent 'have' for piece {index}, but there are only {self.common.num_pieces}")
+
+        self.log.received_have(conn.remote_id, index)
+        with self.state_lock:
+            state = self.neighbor(conn)
+            state.bitfield[index] = True
+            # a new piece can only make us more interested, so this only ever
+            # sends 'interested' (and only if we weren't already)
+            self.update_interest(state)
+            # this might have been the last piece anyone was missing
+            self.check_if_everyone_done()
 
     def on_interested(self, conn, msg):
-        # TODO
-        pass
+        # the neighbor wants pieces from us. used when picking who to unchoke
+        self.log.received_interested(conn.remote_id)
+        with self.state_lock:
+            self.neighbor(conn).they_are_interested = True
 
     def on_not_interested(self, conn, msg):
-        # TODO
-        pass
+        # the neighbor doesn't need anything from us (right now)
+        self.log.received_not_interested(conn.remote_id)
+        with self.state_lock:
+            self.neighbor(conn).they_are_interested = False
+
+    # ---------------------------------------------------------------------
+    # interest and completion helpers
+    # ---------------------------------------------------------------------
+
+    def wants_something_from(self, state):
+        # True if the neighbor has at least one piece we don't.
+        # caller should hold state_lock
+        for we_have, they_have in zip(self.bitfield, state.bitfield):
+            if they_have and not we_have:
+                return True
+        return False
+
+    def update_interest(self, state, always_send=False):
+        # Work out if we're interested in this neighbor and tell it when that changes.
+        # Don't repeat the same message every time, except after a bitfield.
+        # caller should hold state_lock
+        interested = self.wants_something_from(state)
+        if interested == state.we_are_interested and not always_send:
+            return
+
+        state.we_are_interested = interested
+        if interested:
+            state.conn.send(Interested().to_bytes())
+        else:
+            state.conn.send(NotInterested().to_bytes())
+
+    def after_piece_downloaded(self):
+        # Call this after saving a new piece, updating self.bitfield, and sending 'have' to everyone (from on_piece).
+        # Now that we have one more piece, some neighbors might not have anything we need anymore, so send them 'not interested'.
+        with self.state_lock:
+            for state in self.neighbors.values():
+                if state.we_are_interested:
+                    self.update_interest(state)
+            self.check_if_everyone_done()
+
+    def check_if_everyone_done(self):
+        # We stop once every peer in PeerInfo.cfg has the whole file (not just this peer).
+        # Must have met every othe peer to know what they 'have'.
+        # Neighbors are never removed from self.neighbors (even when conn closes) so a peer that finished and left still counts.
+        with self.state_lock:
+            if self.done.is_set():
+                return
+            if not all(self.bitfield):
+                return
+            if len(self.neighbors) < len(self.peers) - 1:
+                return  # some peers haven't connected yet
+            for state in self.neighbors.values():
+                if not state.has_whole_file():
+                    return
+
+            # Only set the flag here. This usually runs on a reader thread,
+            # and stop() waits for reader threads to finish, so stop() has
+            # to be called from the main thread (run() notices the flag).
+            print(f"Peer {self.peer_id}: every peer has the whole file, shutting down")
+            self.done.set()

@@ -44,6 +44,18 @@ class PeerConnection:
             data += chunk
         return data
 
+    def finish_sending(self):
+        # the writer sends everything already queued, then sees None and stops
+        self.send_queue.put(None)
+
+    def shutdown_write(self):
+        # call after the writer thread is done. tells the other side we won't
+        # send anything more (it reads EOF), but we can still read until it closes too
+        try:
+            self.sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
     def close(self):
         with self.lock:
             if self.closed:
