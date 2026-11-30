@@ -15,7 +15,7 @@ from connection import PeerConnection
 from messages import (parse_message, Handshake, HANDSHAKE_LENGTH,
                       CHOKE, UNCHOKE, INTERESTED, NOT_INTERESTED,
                       HAVE, BITFIELD, REQUEST, PIECE,
-                      Bitfield, Interested, NotInterested, Request)
+                      Bitfield, Interested, NotInterested, Request, Have)
 from neighbor import NeighborState
 from peer_log import PeerLog
 
@@ -342,9 +342,55 @@ class Peer:
         pass
 
     def on_piece(self, conn, msg):
-        # TODO: save the piece, update bitfield + bytes_this_interval,
-        # send 'have' to every neighbor, log it, request the next piece
-        pass
+        # handles what to do when neighbor sends a piece
+        index = msg.piece_index
+        data = msg.data
+
+        # ensure index is valid and piece is correct size
+        if index >= self.common.num_pieces:
+            raise ValueError(f"peer {conn.remote_id} sent piece {index}, but there are only {self.common.num_pieces}")
+        if len(data) != self.common.get_piece_size(index):
+            raise ValueError(f"peer {conn.remote_id} sent {len(data)} bytes for piece {index}, expected {self.common.get_piece_size(index)}")
+
+        # check whether self already has this piece
+        with self.state_lock:
+            is_new = not self.bitfield[index]
+
+        # if this is a new piece, write piece into file outside lock since writes are slow and don't want to delay other connections
+        if is_new:
+            self.write_piece(index, data)
+
+        with self.state_lock:
+            state = self.neighbor(conn)
+
+            # if this piece is what was requested, set requested_piece to None since received piece now
+            if state.requested_piece == index:
+                state.requested_piece = None
+
+            # ensure piece is not logged/announced twice
+            if is_new and self.bitfield[index]:
+                is_new = False
+
+            if is_new:
+                self.bitfield[index] = True
+                state.bytes_this_interval += len(data)
+
+                # let neighbors know of this piece self received
+                for s in self.active_neighbors():
+                    s.conn.send(Have(index).to_bytes())
+
+                # log that piece was downloaded/received
+                self.log.downloaded_piece(index, conn.remote_id, sum(self.bitfield))
+                if all(self.bitfield):
+                    self.log.download_complete()
+
+        # send 'not interested' to neighbors with nothing left for us and check if every peer is done
+        if is_new:
+            self.after_piece_downloaded()
+
+        # request another piece from neighbor if its not choking self and has something self needs
+        with self.state_lock:
+            self.request_random_piece(state)
 
     def on_bitfield(self, conn, msg):
         # the neighbor told us every piece it has (only sent right after the handshake)
