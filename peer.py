@@ -38,6 +38,7 @@ class Peer:
             raise ValueError(f"peer {peer_id} is not in PeerInfo.cfg")
 
         self.folder = f"peer_{peer_id}"
+        self.file_path = os.path.join(self.folder, common.file_name)
         self.log = PeerLog(peer_id) # create peer's logger
 
         # Single lock for all protocol state (bitfield, neighbors, etc.).
@@ -105,12 +106,23 @@ class Peer:
 
         if self.info.has_file:
             # make sure the file is actually there before we start
-            path = os.path.join(self.folder, self.common.file_name)
-            if not os.path.exists(path):
-                raise ValueError(f"peer {self.peer_id} should have the file but {path} doesn't exist")
-            size = os.path.getsize(path)
+            if not os.path.exists(self.file_path):
+                raise ValueError(f"peer {self.peer_id} should have the file but {self.file_path} doesn't exist")
+
+            # get file size and ensure its the expected file size
+            size = os.path.getsize(self.file_path)
             if size != self.common.file_size:
-                raise ValueError(f"{path} is {size} bytes but Common.cfg says {self.common.file_size}")
+                raise ValueError(f"{self.file_path} is {size} bytes but Common.cfg says {self.common.file_size}")
+        else:
+            # create file with full file size so pieces that arrive in random order can still be written to correct offset
+            with open(self.file_path, "wb") as f:
+                f.truncate(self.common.file_size)
+
+    def write_piece(self, index, data):
+        # write the data into the file at the specified piece
+        with open(self.file_path, "r+b") as f: # read file that already exists and write bytes into it
+            f.seek(index * self.common.piece_size)
+            f.write(data)
 
     def start_server(self):
         self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
