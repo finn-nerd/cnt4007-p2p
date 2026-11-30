@@ -48,6 +48,8 @@ IP and files, using `docker/Common.cfg` (20 MB file, 16384-byte pieces) and
 | `messages.py` | Message types and parsing to/from bytes |
 | `neighbor.py` | What a peer knows about one neighbor (bitfield, interest, choking) |
 | `peer_log.py` | Every log line the spec requires, in one place |
+| `choking.py` | Preferred and optimistic neighbor timers (sends choke/unchoke) |
+| `test_choking.py` | Tests for choking, run with `python3 -m unittest test_choking` |
 
 ## Implementation Conventions
 

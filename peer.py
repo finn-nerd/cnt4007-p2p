@@ -18,6 +18,7 @@ from messages import (parse_message, Handshake, HANDSHAKE_LENGTH,
                       Bitfield, Interested, NotInterested, Request, Have)
 from neighbor import NeighborState
 from peer_log import PeerLog
+from choking import ChokeManager
 
 RETRIES = 10       # how many times to try connecting to a peer
 RETRY_DELAY = 1    # seconds between tries
@@ -63,6 +64,9 @@ class Peer:
         self.done = threading.Event()
         self.stopped = False  # set once stop() has run (uses conn_lock)
 
+        # preferred + optimistic neighbor timers
+        self.choker = ChokeManager(self)
+
         # which method handles which message type (see handle_message)
         self.handlers = {
             CHOKE: self.on_choke,
@@ -100,6 +104,7 @@ class Peer:
     def start(self):
         self.setup_folder()
         self.start_server()
+        self.choker.start()
         self.connect_to_peers()
 
     def setup_folder(self):
@@ -202,6 +207,7 @@ class Peer:
             self.stopped = True
             all_conns = list(self.connections.values()) + self.pending
         self.done.set()
+        self.choker.stop()  # so nothing new gets queued while we're closing
 
         if self.server:
             try:
