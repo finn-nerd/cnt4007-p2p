@@ -1,7 +1,9 @@
-# The Peer class: sets up the server socket, connects to the other peers,
-# and keeps track of all the connections and which pieces we have.
+# The Peer class, which is responsible for:
+# - setting up server socket
+# - connecting to and tracking all peer connections
+# - tracking which pieces we have so far
+# - tracking what we know about each neighbor
 
-import logging
 import os
 import socket
 import threading
@@ -9,23 +11,14 @@ import time
 import struct
 
 from connection import PeerConnection
-from messages import parse_message, Handshake, HANDSHAKE_LENGTH
+from messages import (parse_message, Handshake, HANDSHAKE_LENGTH,
+                      CHOKE, UNCHOKE, INTERESTED, NOT_INTERESTED,
+                      HAVE, BITFIELD, REQUEST, PIECE)
+from neighbor import NeighborState
+from peer_log import PeerLog
 
 RETRIES = 10       # how many times to try connecting to a peer
 RETRY_DELAY = 1    # seconds between tries
-
-
-def make_logger(peer_id):
-    # writes to log_peer_[peerID].log in the current directory
-    logger = logging.getLogger(f"peer_{peer_id}")
-    logger.setLevel(logging.INFO)
-    logger.propagate = False
-    if not logger.handlers:
-        handler = logging.FileHandler(f"log_peer_{peer_id}.log", mode="w")
-        handler.setFormatter(logging.Formatter("[%(asctime)s]: %(message)s",
-                                               "%Y-%m-%d %H:%M:%S"))
-        logger.addHandler(handler)
-    return logger
 
 
 class Peer:
@@ -43,16 +36,20 @@ class Peer:
             raise ValueError(f"peer {peer_id} is not in PeerInfo.cfg")
 
         self.folder = f"peer_{peer_id}"
-        self.logger = make_logger(peer_id)
+        self.log = PeerLog(peer_id) # create peer's logger
+
+        # Single lock for all protocol state (bitfield, neighbors, etc.).
+        # RLock lets a method holding it call another method that needs it.
+        self.state_lock = threading.RLock()
 
         # True/False for each piece. if we start with the file we have all of them
         self.bitfield = [self.info.has_file] * common.num_pieces
-        self.bitfield_lock = threading.Lock()
 
-        # bitfields the other peers send us, peer_id -> list of bools
-        self.neighbor_bitfields = {}
+        # peer_id -> NeighborState, added once the handshake is done.
+        # Use this to send messages instead of self.connections
+        self.neighbors = {}
 
-        # connections where we know the other peer's id
+        # connections where we know the other peer's id (only used for starting/stopping, uses conn_lock)
         self.connections = {}
         # incoming connections that haven't finished the handshake yet
         self.pending = []
@@ -60,6 +57,18 @@ class Peer:
 
         self.server = None
         self.done = threading.Event()
+
+        # which method handles which message type (see handle_message)
+        self.handlers = {
+            CHOKE: self.on_choke,
+            UNCHOKE: self.on_unchoke,
+            INTERESTED: self.on_interested,
+            NOT_INTERESTED: self.on_not_interested,
+            HAVE: self.on_have,
+            BITFIELD: self.on_bitfield,
+            REQUEST: self.on_request,
+            PIECE: self.on_piece,
+        }
 
     def peers_before_me(self):
         # we connect to everyone listed above us
@@ -76,8 +85,12 @@ class Peer:
         return self.peers[index + 1:]
 
     def has_whole_file(self):
-        with self.bitfield_lock:
+        with self.state_lock:
             return all(self.bitfield)
+
+    def neighbor(self, conn):
+        # the NeighborState for a connection. caller should hold state_lock
+        return self.neighbors[conn.remote_id]
 
     def start(self):
         self.setup_folder()
@@ -128,7 +141,7 @@ class Peer:
 
             conn = PeerConnection(self, sock, p.peer_id, True)
             self.add_connection(conn)
-            self.logger.info(f"Peer {self.peer_id} makes a connection to Peer {p.peer_id}.")
+            self.log.makes_connection(p.peer_id)
             conn.start()
 
     def try_connect(self, p):
@@ -193,18 +206,17 @@ class Peer:
             ack_msg = conn.recv_exact(HANDSHAKE_LENGTH)
 
             # get other peer's id from the ack message
-            other_id = handshake.from_bytes(ack_msg).peer_id
+            other_id = Handshake.from_bytes(ack_msg).peer_id
 
             # verify whether other_id from ack_msg is the same id as the id of the peer in the connection
             if other_id != conn.remote_id:
                 raise ValueError(f"Expected neighbor id ({conn.remote_id}) does not match received neighbor id ({other_id}).")
 
-            return
         # otherwise, wait for a handshake message and send an ack message to other peer
         else:
             recieved_msg = conn.recv_exact(HANDSHAKE_LENGTH)
 
-            other_id = handshake.from_bytes(recieved_msg).peer_id
+            other_id = Handshake.from_bytes(recieved_msg).peer_id
 
             # verify that other_id from received_msg is the same id as the id of the peer in the connection
             if other_id not in [p.peer_id for p in self.peers_after_me()]:
@@ -216,15 +228,17 @@ class Peer:
 
             conn.send(handshake.to_bytes())
 
-            self.logger.info(
-                f"Peer {self.peer_id} is connected from Peer {other_id}."
-            )
+            self.log.connected_from(other_id)
 
-            return
+        self.handshake_done(conn)
+
+    def handshake_done(self, conn):
+        # both sides have handshaked, so start tracking this neighbor
+        with self.state_lock:
+            self.neighbors[conn.remote_id] = NeighborState(
+                conn.remote_id, conn, self.common.num_pieces)
 
     def handle_message(self, conn):
-        # read one message and handle it based on its type
-        
         # verify message length is non-zero/negative
         msg_len = struct.unpack(">I", conn.recv_exact(4))[0]
         if msg_len < 1:
@@ -234,10 +248,9 @@ class Peer:
         msg_type = conn.recv_exact(1)[0]
         payload = conn.recv_exact(msg_len - 1)
 
+        # parse_message raises ValueError on an unknown type, so the lookup below is safe
         message = parse_message(msg_type, payload, self.common.num_pieces)
-
-        # TODO: handle message after parsing
-        print(f"MESSAGE: --------------------------\n{message}\n-----------------------------------")
+        self.handlers[msg_type](conn, message) # pass to handler
 
     def connection_closed(self, conn):
         with self.conn_lock:
@@ -245,3 +258,41 @@ class Peer:
                 self.pending.remove(conn)
             if self.connections.get(conn.remote_id) is conn:
                 del self.connections[conn.remote_id]
+
+    # ---------------------------------------------------------------------
+    # message handlers, one per type. each runs on that connection's reader thread.
+    # ---------------------------------------------------------------------
+
+    def on_choke(self, conn, msg):
+        # TODO: log choked_by, set they_choke_us, give back requested_piece
+        # so another neighbor can be asked for it
+        pass
+
+    def on_unchoke(self, conn, msg):
+        # TODO: log unchoked_by, clear they_choke_us, request a random piece
+        pass
+
+    def on_request(self, conn, msg):
+        # TODO: send the piece if we aren't choking this neighbor
+        pass
+
+    def on_piece(self, conn, msg):
+        # TODO: save the piece, update bitfield + bytes_this_interval,
+        # send 'have' to every neighbor, log it, request the next piece
+        pass
+
+    def on_bitfield(self, conn, msg):
+        # TODO
+        pass
+
+    def on_have(self, conn, msg):
+        # TODO
+        pass
+
+    def on_interested(self, conn, msg):
+        # TODO
+        pass
+
+    def on_not_interested(self, conn, msg):
+        # TODO
+        pass

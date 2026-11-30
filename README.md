@@ -31,4 +31,14 @@ Each peer writes its log to `log_peer_<peerID>.log`.
 | `config.py` | Parses and validates `Common.cfg` and `PeerInfo.cfg` |
 | `peer.py` | Peer process: server socket, outgoing connections, shared state |
 | `connection.py` | One TCP connection to a neighbor (reader + writer threads) |
-| `messages.py` | Message types and parsing to/from bytes
+| `messages.py` | Message types and parsing to/from bytes |
+| `neighbor.py` | What a peer knows about one neighbor (bitfield, interest, choking) |
+| `peer_log.py` | Every log line the spec requires, in one place |
+
+## Team conventions
+
+- All protocol state (`Peer.bitfield` and everything in `Peer.neighbors`) is
+  guarded by the single `Peer.state_lock`.
+- Each message type has one handler, `Peer.on_<type>(conn, msg)`.
+- Write log lines through `self.log.<method>()` (see `peer_log.py`) to ensure correct wording.
+- Send protocol messages through `self.neighbors[...]`, not `self.connections`.
